@@ -31,7 +31,7 @@ Stem From RoboMaster 2026
 - **低成本硬件。** 机械臂使用 SO-101 主从臂，结构件用 PLA-CF 打印，夹爪触点用 TPU95A 打印，整体可以低成本复现。
 - **数据开源。** 185 条遥操作 episode 已经整理成数据集，放在 [Hugging Face](https://huggingface.co/datasets/bllx/unit_LV.1_update_185eps)。
 - **Astra Pro 深度接入。** 新一套 ctypes 封装，把 OpenNI2 的 C API 接到 LeRobot 的相机抽象上；彩色、灰度深度、JET 深度和原始深度都能进数据集，点云训练也有完整链路。
-- **结果诚实。** 当前成功率约 8/10，失败原因和已知限制都写在文档里，没有把回放结果包装成比赛指标。
+- **结果诚实。** 当前成功率约 8/10，失败原因和已知限制都写在文档里
 
 ## 效果展示
 
