@@ -1,0 +1,39 @@
+Orbbec Astra Pro Integration for LeRobot
+========================================
+
+This project integrates the Orbbec Astra Pro structured-light depth camera into
+Hugging Face LeRobot and adds a point-cloud observation processor for ACT training.
+
+Upstream project
+----------------
+LeRobot — https://github.com/huggingface/lerobot
+Copyright 2024-2026 The HuggingFace Inc. team.
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Base revision used by this project:
+  commit 0f392484458cb5ebca0310c0c4c47390a31c80ed
+  pyproject version 0.4.4 (2026-02-03)
+
+Files derived from or based on LeRobot
+--------------------------------------
+New files (written for this project, using LeRobot camera/processor APIs and
+copyright headers inherited from the upstream template):
+  src/lerobot/cameras/orbbec_astra/__init__.py
+  src/lerobot/cameras/orbbec_astra/_openni2_ctypes.py
+  src/lerobot/cameras/orbbec_astra/configuration_orbbec_astra.py
+  src/lerobot/cameras/orbbec_astra/camera_orbbec_astra.py
+  src/lerobot/processor/pointcloud_processor.py
+
+Modified LeRobot files (Apache-2.0, see upstream headers):
+  src/lerobot/cameras/utils.py
+  src/lerobot/processor/__init__.py
+  src/lerobot/policies/act/processor_act.py
+  src/lerobot/scripts/lerobot_record.py
+  src/lerobot/utils/control_utils.py
+
+Third-party components not included in this repository
+-------------------------------------------------------
+- Orbbec OpenNI SDK / OpenNI2 runtime (Orbbec proprietary license) — install
+  separately; only referenced at runtime via OpenNI2.dll.
+- Orbbec Astra Pro USB driver — install separately.
+- LeRobot source tree and its tests/artifacts — not vendored here.

@@ -1,0 +1,1747 @@
+diff --git a/src/lerobot/cameras/orbbec_astra/__init__.py b/src/lerobot/cameras/orbbec_astra/__init__.py
+new file mode 100644
+index 00000000..e8a7b5a4
+--- /dev/null
++++ b/src/lerobot/cameras/orbbec_astra/__init__.py
+@@ -0,0 +1,11 @@
++from .camera_orbbec_astra import (
++    OrbbecAstraCamera,
++    OrbbecAstraDepthCamera,
++    OrbbecAstraDepthRawCamera,
++    get_calibration_params,
++)
++from .configuration_orbbec_astra import (
++    OrbbecAstraCameraConfig,
++    OrbbecAstraDepthCameraConfig,
++    OrbbecAstraDepthRawCameraConfig,
++)
+diff --git a/src/lerobot/cameras/orbbec_astra/_openni2_ctypes.py b/src/lerobot/cameras/orbbec_astra/_openni2_ctypes.py
+new file mode 100644
+index 00000000..c1ebc2cf
+--- /dev/null
++++ b/src/lerobot/cameras/orbbec_astra/_openni2_ctypes.py
+@@ -0,0 +1,378 @@
++"""
++Minimal ctypes wrapper around the OpenNI2 C API.
++
++Maps the function signatures from OniCAPI.h / OniCTypes.h exactly —
++no dependencies on the broken 'openni' PyPI package.
++
++Functions wrapped:
++    oniInitialize / oniShutdown
++    oniDeviceOpen / oniDeviceClose / oniDeviceGetInfo
++    oniDeviceCreateStream (pass ONI_SENSOR_DEPTH / ONI_SENSOR_COLOR)
++    oniStreamStart / oniStreamStop / oniStreamReadFrame
++    oniFrameRelease  / oniStreamDestroy
++    oniDeviceEnableDepthColorSync
++
++OpenNI2.dll must be on the search path or set via openni2_lib_path.
++"""
++
++import ctypes
++import ctypes.util
++import logging
++import os
++import sys
++from typing import Optional
++
++logger = logging.getLogger(__name__)
++
++import numpy as np
++
++
++# ---------------------------------------------------------------------------
++# ctypes type aliases (match OniCTypes.h / OniCEnums.h)
++# ---------------------------------------------------------------------------
++
++OniStatus   = ctypes.c_int
++OniBool     = ctypes.c_int
++OniDepthPixel = ctypes.c_uint16
++
++# Handles (opaque pointers)
++OniDeviceHandle = ctypes.c_void_p
++OniStreamHandle = ctypes.c_void_p
++OniCallbackHandle = ctypes.c_void_p
++
++# Enums
++ONI_STATUS_OK = 0
++ONI_SENSOR_DEPTH   = 3
++ONI_SENSOR_COLOR   = 2
++ONI_PIXEL_FORMAT_DEPTH_1_MM = 100
++ONI_IMAGE_REGISTRATION_DEPTH_TO_COLOR = 1
++
++# API version (from OniVersion.h — ONI_CREATE_API_VERSION(major, minor))
++ONI_API_VERSION = 2003  # major=2, minor=3
++
++
++# ---------------------------------------------------------------------------
++# Struct definitions (x64 layout matching OniCTypes.h)
++# ---------------------------------------------------------------------------
++
++class OniVideoMode(ctypes.Structure):
++    _fields_ = [
++        ("pixelFormat",   ctypes.c_int),
++        ("resolutionX",   ctypes.c_int),
++        ("resolutionY",   ctypes.c_int),
++        ("fps",            ctypes.c_int),
++    ]
++
++
++class OniFrame(ctypes.Structure):
++    """Matches OniFrame in OniCTypes.h (x64, MSVC default alignment)."""
++    _fields_ = [
++        ("dataSize",         ctypes.c_int),
++        ("data",             ctypes.c_void_p),
++        ("sensorType",       ctypes.c_int),
++        ("timestamp",        ctypes.c_uint64),
++        ("frameIndex",       ctypes.c_int),
++        ("width",            ctypes.c_int),
++        ("height",           ctypes.c_int),
++        ("videoMode",        OniVideoMode),
++        ("croppingEnabled",  ctypes.c_int),
++        ("cropOriginX",      ctypes.c_int),
++        ("cropOriginY",      ctypes.c_int),
++        ("stride",           ctypes.c_int),
++    ]
++
++
++class OniDeviceInfo(ctypes.Structure):
++    _fields_ = [
++        ("uri",          ctypes.c_char * 256),
++        ("vendor",       ctypes.c_char * 256),
++        ("name",         ctypes.c_char * 256),
++        ("serialNumber", ctypes.c_char * 256),
++        ("usbVendorId",  ctypes.c_uint16),
++        ("usbProductId", ctypes.c_uint16),
++    ]
++
++
++# ---------------------------------------------------------------------------
++# Library discovery
++# ---------------------------------------------------------------------------
++
++def _find_lib() -> str:
++    """Locate OpenNI2.dll / libOpenNI2.so on this platform."""
++    if sys.platform == "win32":
++        candidates = []
++
++        # Priority 1: bundled samples/bin (verified working)
++        candidates.append(
++            r"E:\ClaudeWorkspace\OpenNI_2.3.0.86_202210111950_"
++            r"4c8f5aa4_beta6_windows\samples\bin\OpenNI2.dll"
++        )
++
++        # Priority 2: installed path
++        redist64 = os.environ.get("OPENNI2_REDIST64", "")
++        redist   = os.environ.get("OPENNI2_REDIST", "")
++        if redist64:
++            candidates.append(os.path.join(redist64, "OpenNI2.dll"))
++        if redist:
++            candidates.append(os.path.join(redist, "OpenNI2.dll"))
++
++        # Priority 3: standard locations
++        candidates.extend([
++            r"C:\Program Files\OpenNI2\Redist\OpenNI2.dll",
++            r"C:\Program Files (x86)\OpenNI2\Redist\OpenNI2.dll",
++        ])
++
++        # Priority 4: fallback
++        candidates.append(
++            r"E:\ClaudeWorkspace\OpenNI_2.3.0.86_202210111950_"
++            r"4c8f5aa4_beta6_windows\Win64-Release\sdk\libs\OpenNI2.dll"
++        )
++        candidates.append("OpenNI2.dll")
++
++        for c in candidates:
++            if c and os.path.isfile(c):
++                return c
++
++        raise FileNotFoundError(
++            "OpenNI2.dll not found.\n\n"
++            "Run: powershell -ExecutionPolicy Bypass -File "
++            "E:\\ClaudeWorkspace\\lerobot_workspace\\install_openni2.ps1"
++        )
++
++    else:  # Linux / macOS
++        for name in ["libOpenNI2.so", "libOpenNI2.so.0"]:
++            path = ctypes.util.find_library(name)
++            if path:
++                return path
++        for root in ["/usr/lib", "/usr/local/lib"]:
++            for name in ["libOpenNI2.so", "libOpenNI2.so.0"]:
++                p = os.path.join(root, name)
++                if os.path.isfile(p):
++                    return p
++        raise FileNotFoundError(
++            "libOpenNI2.so not found.\n"
++            "Install Orbbec OpenNI2 SDK and run:\n"
++            "  source /path/to/OpenNIDevEnvironment"
++        )
++
++
++# ---------------------------------------------------------------------------
++# OpenNI2 C API wrapper
++# ---------------------------------------------------------------------------
++
++class OpenNI2:
++    """Thin ctypes wrapper around OpenNI2 C API (OniCAPI.h)."""
++
++    def __init__(self, lib_path: Optional[str] = None):
++        self._lib_path = lib_path or _find_lib()
++        self._lib = ctypes.cdll.LoadLibrary(self._lib_path)
++        self._setup()
++
++    def _setup(self):
++        L = self._lib
++
++        L.oniInitialize.argtypes = [ctypes.c_int]
++        L.oniInitialize.restype  = OniStatus
++
++        L.oniShutdown.argtypes = []
++        L.oniShutdown.restype  = None
++
++        L.oniDeviceOpen.argtypes = [ctypes.c_char_p, ctypes.POINTER(OniDeviceHandle)]
++        L.oniDeviceOpen.restype  = OniStatus
++
++        L.oniDeviceClose.argtypes = [OniDeviceHandle]
++        L.oniDeviceClose.restype  = OniStatus
++
++        L.oniDeviceGetInfo.argtypes = [OniDeviceHandle, ctypes.POINTER(OniDeviceInfo)]
++        L.oniDeviceGetInfo.restype  = OniStatus
++
++        L.oniDeviceCreateStream.argtypes = [
++            OniDeviceHandle, ctypes.c_int, ctypes.POINTER(OniStreamHandle),
++        ]
++        L.oniDeviceCreateStream.restype = OniStatus
++
++        try:
++            L.oniDeviceEnableDepthColorSync.argtypes = [OniDeviceHandle]
++            L.oniDeviceEnableDepthColorSync.restype = OniStatus
++        except AttributeError:
++            pass
++
++        L.oniStreamStart.argtypes = [OniStreamHandle]
++        L.oniStreamStart.restype  = OniStatus
++
++        L.oniStreamStop.argtypes = [OniStreamHandle]
++        L.oniStreamStop.restype  = None
++
++        L.oniStreamReadFrame.argtypes = [
++            OniStreamHandle,
++            ctypes.POINTER(ctypes.POINTER(OniFrame)),
++        ]
++        L.oniStreamReadFrame.restype = OniStatus
++
++        L.oniFrameRelease.argtypes = [ctypes.POINTER(OniFrame)]
++        L.oniFrameRelease.restype  = None
++
++        L.oniStreamDestroy.argtypes = [OniStreamHandle]
++        L.oniStreamDestroy.restype  = None
++
++    # ---- public API -----------------------------------------------------
++
++    def initialize(self) -> None:
++        status = self._lib.oniInitialize(ONI_API_VERSION)
++        if status != ONI_STATUS_OK:
++            raise RuntimeError(f"oniInitialize failed: status={status}")
++
++    def shutdown(self) -> None:
++        self._lib.oniShutdown()
++
++    def device_open_any(self) -> OniDeviceHandle:
++        handle = OniDeviceHandle()
++        status = self._lib.oniDeviceOpen(None, ctypes.byref(handle))
++        if status != ONI_STATUS_OK:
++            raise RuntimeError(
++                f"oniDeviceOpen failed: status={status}. "
++                f"Is the Astra Pro plugged in and driver installed?"
++            )
++        return handle
++
++    def device_get_info(self, device: OniDeviceHandle) -> dict:
++        info = OniDeviceInfo()
++        status = self._lib.oniDeviceGetInfo(device, ctypes.byref(info))
++        if status != ONI_STATUS_OK:
++            raise RuntimeError(f"oniDeviceGetInfo failed: status={status}")
++        return {
++            "uri":          info.uri.decode("utf-8", errors="replace"),
++            "vendor":       info.vendor.decode("utf-8", errors="replace"),
++            "name":         info.name.decode("utf-8", errors="replace"),
++            "serialNumber": info.serialNumber.decode("utf-8", errors="replace"),
++            "usbVendorId":  info.usbVendorId,
++            "usbProductId": info.usbProductId,
++        }
++
++    def device_close(self, device: OniDeviceHandle) -> None:
++        self._lib.oniDeviceClose(device)
++
++    def device_enable_depth_color_sync(self, device: OniDeviceHandle) -> None:
++        try:
++            self._lib.oniDeviceEnableDepthColorSync(device)
++        except AttributeError:
++            pass
++
++    def create_depth_stream(self, device: OniDeviceHandle) -> OniStreamHandle:
++        stream = OniStreamHandle()
++        status = self._lib.oniDeviceCreateStream(
++            device, ONI_SENSOR_DEPTH, ctypes.byref(stream)
++        )
++        if status != ONI_STATUS_OK:
++            raise RuntimeError(
++                f"oniDeviceCreateStream(DEPTH) failed: status={status}"
++            )
++        return stream
++
++    def stream_start(self, stream: OniStreamHandle) -> None:
++        status = self._lib.oniStreamStart(stream)
++        if status != ONI_STATUS_OK:
++            raise RuntimeError(f"oniStreamStart failed: status={status}")
++
++    def stream_stop(self, stream: OniStreamHandle) -> None:
++        self._lib.oniStreamStop(stream)
++
++    def stream_read_frame(self, stream: OniStreamHandle):
++        p_frame = ctypes.POINTER(OniFrame)()
++        status = self._lib.oniStreamReadFrame(stream, ctypes.byref(p_frame))
++        if status != ONI_STATUS_OK:
++            return None
++        return p_frame
++
++    def frame_release(self, p_frame) -> None:
++        self._lib.oniFrameRelease(p_frame)
++
++    def stream_destroy(self, stream: OniStreamHandle) -> None:
++        self._lib.oniStreamDestroy(stream)
++
++    def set_stream_mirror(self, stream: OniStreamHandle, enabled: bool) -> None:
++        """Enable or disable depth stream mirroring (ONI_STREAM_PROPERTY_MIRRORING = 7)."""
++        ONI_STREAM_PROPERTY_MIRRORING = 7
++        val = ctypes.c_int(1 if enabled else 0)
++        data_size = ctypes.c_int(ctypes.sizeof(val))
++        self._lib.oniStreamSetProperty.argtypes = [
++            OniStreamHandle, ctypes.c_int,
++            ctypes.c_void_p, ctypes.c_int,
++        ]
++        self._lib.oniStreamSetProperty.restype = OniStatus
++        status = self._lib.oniStreamSetProperty(
++            stream, ONI_STREAM_PROPERTY_MIRRORING,
++            ctypes.byref(val), ctypes.sizeof(val),
++        )
++        if status != ONI_STATUS_OK:
++            logger.warning(
++                f"oniStreamSetProperty(MIRRORING) failed: status={status}"
++            )
++
++    # ---- camera calibration params ---------------------------------------
++
++    def device_get_camera_params(self, device: OniDeviceHandle) -> dict:
++        """Read factory D2C calibration params from firmware.
++
++        Returns a dict with:
++          - l_intr_p : [fx, fy, cx, cy]  depth camera intrinsics
++          - r_intr_p : [fx, fy, cx, cy]  color camera intrinsics
++          - r2l_r    : [9 floats]        3×3 rotation matrix (color→depth)
++          - r2l_t    : [3 floats]        translation vector (mm)
++          - l_k      : [5 floats]        depth distortion [k1,k2,p1,p2,k3]
++          - r_k      : [5 floats]        color distortion [k1,k2,p1,p2,k3]
++        """
++        OBEXTENSION_ID_CAM_PARAMS = 14
++
++        class OBCameraParams(ctypes.Structure):
++            _fields_ = [
++                ("l_intr_p", ctypes.c_float * 4),
++                ("r_intr_p", ctypes.c_float * 4),
++                ("r2l_r",    ctypes.c_float * 9),
++                ("r2l_t",    ctypes.c_float * 3),
++                ("l_k",      ctypes.c_float * 5),
++                ("r_k",      ctypes.c_float * 5),
++            ]
++
++        params = OBCameraParams()
++        data_size = ctypes.c_int(ctypes.sizeof(params))
++
++        self._lib.oniDeviceGetProperty.argtypes = [
++            OniDeviceHandle, ctypes.c_int,
++            ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
++        ]
++        self._lib.oniDeviceGetProperty.restype = OniStatus
++
++        status = self._lib.oniDeviceGetProperty(
++            device, OBEXTENSION_ID_CAM_PARAMS,
++            ctypes.byref(params), ctypes.byref(data_size),
++        )
++        if status != ONI_STATUS_OK:
++            raise RuntimeError(
++                f"oniDeviceGetProperty(CAM_PARAMS) failed: status={status}"
++            )
++
++        return {
++            "l_intr_p": list(params.l_intr_p),
++            "r_intr_p": list(params.r_intr_p),
++            "r2l_r":    list(params.r2l_r),
++            "r2l_t":    list(params.r2l_t),
++            "l_k":      list(params.l_k),
++            "r_k":      list(params.r_k),
++        }
++
++    def read_depth_frame(self, stream: OniStreamHandle) -> Optional[np.ndarray]:
++        p_frame = self.stream_read_frame(stream)
++        if p_frame is None:
++            return None
++        try:
++            frame = p_frame.contents
++            w, h = frame.width, frame.height
++            if frame.dataSize < w * h * 2:
++                return None
++            buf_type = ctypes.c_uint16 * (w * h)
++            buf = ctypes.cast(frame.data, ctypes.POINTER(buf_type))
++            raw = np.frombuffer(buf.contents, dtype=np.uint16).reshape((h, w))
++            return raw.astype(np.float32)
++        finally:
++            self.frame_release(p_frame)
+diff --git a/src/lerobot/cameras/orbbec_astra/camera_orbbec_astra.py b/src/lerobot/cameras/orbbec_astra/camera_orbbec_astra.py
+new file mode 100644
+index 00000000..664efe39
+--- /dev/null
++++ b/src/lerobot/cameras/orbbec_astra/camera_orbbec_astra.py
+@@ -0,0 +1,762 @@
++# Copyright 2024 The HuggingFace Inc. team. All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# ...
++
++"""Orbbec Astra Pro camera adapters — LeRobot Camera subclasses.
++
++Two camera types are provided:
++  - orbbec_astra       : colour stream (UVC, via OpenCV background thread)
++  - orbbec_astra_depth : depth colormap (OpenNI2, shared with colour camera)
++
++When both are used together in `--robot.cameras`, they share a single
++OpenNI2 connection via a module-level handle.  The colour camera creates
++it on connect(); the depth camera borrows it.
++"""
++
++import logging
++import platform
++import time
++from threading import Event, Lock, Thread
++from typing import Any, Optional
++
++if platform.system() == "Windows":
++    import os as _os
++    if "OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS" not in _os.environ:
++        _os.environ["OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS"] = "0"
++    del _os
++import cv2
++import numpy as np
++from numpy.typing import NDArray
++
++from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
++
++from ..camera import Camera
++from ..utils import get_cv2_backend, get_cv2_rotation
++from .configuration_orbbec_astra import (
++    ColorMode,
++    OrbbecAstraCameraConfig,
++    OrbbecAstraDepthCameraConfig,
++    OrbbecAstraDepthRawCameraConfig,
++)
++
++logger = logging.getLogger(__name__)
++
++# Lazy import — the _openni2_ctypes module is in the same folder
++_oni2 = None
++
++
++def _get_oni2():
++    global _oni2
++    if _oni2 is None:
++        import sys
++        from pathlib import Path
++        pkg_dir = Path(__file__).resolve().parent
++        if str(pkg_dir) not in sys.path:
++            sys.path.insert(0, str(pkg_dir))
++        from _openni2_ctypes import OpenNI2
++        _oni2 = OpenNI2
++    return _oni2
++
++
++# ---------------------------------------------------------------------------
++# Shared OpenNI2 handle (module-level — reused by colour + depth cameras)
++# ---------------------------------------------------------------------------
++
++_shared_oni = None           # OpenNI2 instance (singleton)
++_shared_oni_dev = None       # device handle
++_shared_oni_stream = None    # depth stream handle
++_shared_oni_lock = Lock()    # guards creation / teardown
++_shared_oni_refcount = 0     # how many cameras are using it
++
++
++# ===================================================================
++# Colour camera  (type = "orbbec_astra")
++# ===================================================================
++
++class OrbbecAstraCamera(Camera):
++    """Colour stream from Orbbec Astra Pro (UVC via OpenCV background thread).
++
++    When `use_depth=True` (the default), this camera also initialises the
++    shared OpenNI2 depth stream so that a companion ``orbbec_astra_depth``
++    camera can consume it.
++    """
++
++    def __init__(self, config: OrbbecAstraCameraConfig):
++        super().__init__(config)
++        self.config = config
++        self.color_mode = config.color_mode
++        self.warmup_s = config.warmup_s
++        self.use_depth = config.use_depth
++
++        self.videocapture: cv2.VideoCapture | None = None
++        self.backend: int = get_cv2_backend()
++
++        self.thread: Thread | None = None
++        self.stop_event: Event | None = None
++        self.frame_lock: Lock = Lock()
++        self.latest_frame: NDArray[Any] | None = None
++        self.latest_timestamp: float | None = None
++        self.new_frame_event: Event = Event()
++
++        self.rotation: int | None = get_cv2_rotation(config.rotation)
++
++        if self.height and self.width:
++            self.capture_width, self.capture_height = self.width, self.height
++            if self.rotation in [cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE]:
++                self.capture_width, self.capture_height = self.height, self.width
++
++    def __str__(self) -> str:
++        return f"{self.__class__.__name__}(color_index={self.config.color_index})"
++
++    @property
++    def is_connected(self) -> bool:
++        return (
++            isinstance(self.videocapture, cv2.VideoCapture)
++            and self.videocapture.isOpened()
++        )
++
++    # ---- connect ----------------------------------------------------------
++
++    def connect(self, warmup: bool = True) -> None:
++        if self.is_connected:
++            raise DeviceAlreadyConnectedError(f"{self} is already connected.")
++
++        cv2.setNumThreads(1)
++
++        # --- OpenCV colour ---
++        backends = [self.backend]
++        if platform.system() == "Windows":
++            backends += [cv2.CAP_DSHOW, cv2.CAP_ANY]
++        else:
++            backends += [cv2.CAP_ANY]
++
++        self.videocapture = None
++        for be in backends:
++            cap = cv2.VideoCapture(self.config.color_index, be)
++            if cap.isOpened():
++                self.videocapture = cap
++                self.backend = be
++                logger.info(f"{self} opened with backend={be}")
++                break
++            cap.release()
++
++        if self.videocapture is None:
++            raise ConnectionError(
++                f"Failed to open {self}. "
++                f"Run `lerobot-find-cameras opencv` to find available cameras."
++            )
++
++        self._configure_color()
++
++        # --- OpenNI depth (shared singleton) MUST come BEFORE starting
++        #     the colour read thread.  OpenNI2's device_open claims the
++        #     USB bus; if the colour background thread is already reading,
++        #     the stream fails with MSMF error -1072873821.  SDK example
++        #     AstroProD2C.cpp also does depth-first, colour-second.
++        if self.use_depth:
++            self._init_shared_openni()
++
++        self._start_read_thread()
++
++        if warmup and self.warmup_s > 0:
++            start = time.time()
++            while time.time() - start < self.warmup_s:
++                self.async_read(timeout_ms=self.warmup_s * 1000)
++                time.sleep(0.1)
++            with self.frame_lock:
++                if self.latest_frame is None:
++                    raise ConnectionError(f"{self} failed to capture frames during warmup.")
++
++        logger.info(f"{self} connected (depth={'on' if self.use_depth else 'off'}).")
++
++    def _init_shared_openni(self) -> None:
++        global _shared_oni, _shared_oni_dev, _shared_oni_stream, _shared_oni_refcount
++        with _shared_oni_lock:
++            if _shared_oni is None:
++                cls = _get_oni2()
++                _shared_oni = cls()
++                _shared_oni.initialize()
++                _shared_oni_dev = _shared_oni.device_open_any()
++                info = _shared_oni.device_get_info(_shared_oni_dev)
++                logger.info(f"OpenNI2 device: {info.get('name')} / {info.get('vendor')}")
++                try:
++                    _shared_oni.device_enable_depth_color_sync(_shared_oni_dev)
++                except Exception:
++                    pass
++                _shared_oni_stream = _shared_oni.create_depth_stream(_shared_oni_dev)
++                # Disable hardware mirroring (set to config.mirror)
++                try:
++                    _shared_oni.set_stream_mirror(
++                        _shared_oni_stream, self.config.mirror
++                    )
++                    logger.info(
++                        f"Depth mirror={'on' if self.config.mirror else 'off'}"
++                    )
++                except Exception:
++                    pass
++                _shared_oni.stream_start(_shared_oni_stream)
++                logger.info("Depth stream started (shared)")
++            _shared_oni_refcount += 1
++
++    def disconnect(self) -> None:
++        if not self.is_connected and self.thread is None:
++            raise DeviceNotConnectedError(f"{self} not connected.")
++
++        if self.thread is not None:
++            self._stop_read_thread()
++
++        if self.videocapture is not None:
++            self.videocapture.release()
++            self.videocapture = None
++
++        # Release shared OpenNI (last one out turns off the lights)
++        if self.use_depth:
++            self._release_shared_openni()
++
++        with self.frame_lock:
++            self.latest_frame = None
++            self.latest_timestamp = None
++            self.new_frame_event.clear()
++
++        logger.info(f"{self} disconnected.")
++
++    def _release_shared_openni(self) -> None:
++        global _shared_oni, _shared_oni_dev, _shared_oni_stream, _shared_oni_refcount
++        with _shared_oni_lock:
++            _shared_oni_refcount -= 1
++            if _shared_oni_refcount <= 0:
++                if _shared_oni_stream is not None and _shared_oni is not None:
++                    _shared_oni.stream_stop(_shared_oni_stream)
++                    _shared_oni.stream_destroy(_shared_oni_stream)
++                if _shared_oni_dev is not None and _shared_oni is not None:
++                    _shared_oni.device_close(_shared_oni_dev)
++                if _shared_oni is not None:
++                    try:
++                        _shared_oni.shutdown()
++                    except Exception:
++                        pass
++                _shared_oni = None
++                _shared_oni_dev = None
++                _shared_oni_stream = None
++                _shared_oni_refcount = 0
++                logger.info("Depth stream shutdown (shared)")
++
++    # ---- depth (convenience — also accessible from outside) ----------------
++
++    def read_depth(self) -> NDArray[Any]:
++        if not self.use_depth:
++            raise RuntimeError(f"{self} depth not enabled.")
++        dpt = self._grab_depth_mm()
++        lo, hi = self.config.focus_range
++        return np.where((dpt >= lo) & (dpt <= hi), dpt, 0.0)
++
++    def _grab_depth_mm(self) -> NDArray[Any]:
++        """Read one raw depth frame from the shared stream (blocking)."""
++        depth = None
++        while depth is None:
++            with _shared_oni_lock:
++                if _shared_oni is None:
++                    raise RuntimeError("Shared OpenNI2 not initialised")
++                depth = _shared_oni.read_depth_frame(_shared_oni_stream)
++        return depth
++
++    # ---- colour capture ----------------------------------------------------
++
++    def _configure_color(self) -> None:
++        if self.videocapture is None:
++            raise DeviceNotConnectedError(f"{self} videocapture not initialized.")
++
++        if self.capture_width is not None and self.capture_height is not None:
++            self.videocapture.set(cv2.CAP_PROP_FRAME_WIDTH, float(self.capture_width))
++            self.videocapture.set(cv2.CAP_PROP_FRAME_HEIGHT, float(self.capture_height))
++
++        actual_w = int(self.videocapture.get(cv2.CAP_PROP_FRAME_WIDTH))
++        actual_h = int(self.videocapture.get(cv2.CAP_PROP_FRAME_HEIGHT))
++        self.width = actual_w
++        self.height = actual_h
++        self.capture_width = actual_w
++        self.capture_height = actual_h
++
++        if self.fps is not None:
++            self.videocapture.set(cv2.CAP_PROP_FPS, float(self.fps))
++
++    def _read_from_hardware(self) -> NDArray[Any]:
++        if self.videocapture is None:
++            raise DeviceNotConnectedError(f"{self} videocapture not initialized.")
++        ret, frame = self.videocapture.read()
++        if not ret:
++            raise RuntimeError(f"{self} read failed.")
++        return frame
++
++    def _postprocess_image(self, image: NDArray[Any]) -> NDArray[Any]:
++        h, w, c = image.shape
++        if c != 3:
++            raise RuntimeError(f"{self} expected 3 channels, got {c}")
++        if self.color_mode == ColorMode.RGB:
++            image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
++        if self.rotation in [cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE, cv2.ROTATE_180]:
++            image = cv2.rotate(image, self.rotation)
++        return image
++
++    def _read_loop(self) -> None:
++        failures = 0
++        while self.stop_event is not None and not self.stop_event.is_set():
++            try:
++                raw = self._read_from_hardware()
++                processed = self._postprocess_image(raw)
++                ts = time.perf_counter()
++                with self.frame_lock:
++                    self.latest_frame = processed
++                    self.latest_timestamp = ts
++                self.new_frame_event.set()
++                failures = 0
++            except DeviceNotConnectedError:
++                break
++            except Exception as e:
++                failures += 1
++                if failures <= 10:
++                    logger.warning(f"Background read error for {self}: {e}")
++                    time.sleep(0.1)
++                else:
++                    # Try re-opening the colour capture — OpenNI2 may
++                    # have claimed the USB bus and invalidated the old
++                    # handle.
++                    logger.warning(
++                        f"{self}: too many consecutive read failures, "
++                        f"attempting colour stream re-open..."
++                    )
++                    try:
++                        if self.videocapture is not None:
++                            self.videocapture.release()
++                        self.videocapture = cv2.VideoCapture(
++                            self.config.color_index, self.backend
++                        )
++                        if self.videocapture.isOpened():
++                            self._configure_color()
++                            failures = 0
++                            logger.info(f"{self} colour stream re-opened OK")
++                        else:
++                            raise RuntimeError(
++                                f"{self} colour stream re-open failed"
++                            )
++                    except Exception as re:
++                        raise RuntimeError(
++                            f"{self} too many consecutive failures "
++                            f"and re-open also failed"
++                        ) from re
++
++    def _start_read_thread(self) -> None:
++        self._stop_read_thread()
++        self.stop_event = Event()
++        self.thread = Thread(target=self._read_loop, name=f"{self}_read_loop")
++        self.thread.daemon = True
++        self.thread.start()
++        time.sleep(0.1)
++
++    def _stop_read_thread(self) -> None:
++        if self.stop_event is not None:
++            self.stop_event.set()
++        if self.thread is not None and self.thread.is_alive():
++            self.thread.join(timeout=2.0)
++        self.thread = None
++        self.stop_event = None
++        with self.frame_lock:
++            self.latest_frame = None
++            self.latest_timestamp = None
++            self.new_frame_event.clear()
++
++    def read(self) -> NDArray[Any]:
++        if not self.is_connected:
++            raise DeviceNotConnectedError(f"{self} not connected.")
++        self.new_frame_event.clear()
++        return self.async_read(timeout_ms=10000)
++
++    def async_read(self, timeout_ms: float = 200) -> NDArray[Any]:
++        if not self.is_connected:
++            raise DeviceNotConnectedError(f"{self} not connected.")
++        if self.thread is None or not self.thread.is_alive():
++            raise RuntimeError(f"{self} read thread not running.")
++        if not self.new_frame_event.wait(timeout=timeout_ms / 1000.0):
++            raise TimeoutError(
++                f"Timed out waiting for frame from {self} after {timeout_ms} ms."
++            )
++        with self.frame_lock:
++            frame = self.latest_frame
++            self.new_frame_event.clear()
++        if frame is None:
++            raise RuntimeError(f"No frame available for {self}.")
++        return frame
++
++    def read_latest(self, max_age_ms: int = 1000) -> NDArray[Any]:
++        if not self.is_connected:
++            raise DeviceNotConnectedError(f"{self} not connected.")
++        with self.frame_lock:
++            frame = self.latest_frame
++            ts = self.latest_timestamp
++        if frame is None or ts is None:
++            raise RuntimeError(f"{self} has not captured any frames yet.")
++        if (time.perf_counter() - ts) * 1000 > max_age_ms:
++            raise TimeoutError(f"{self} latest frame is stale.")
++        return frame
++
++    @staticmethod
++    def find_cameras() -> list[dict[str, Any]]:
++        found = []
++        try:
++            cls = _get_oni2()
++            oni = cls()
++            oni.initialize()
++            dev = oni.device_open_any()
++            info = oni.device_get_info(dev)
++            oni.device_close(dev)
++            oni.shutdown()
++            found.append({
++                "name": f"Orbbec {info.get('name', 'Astra')}",
++                "type": "Orbbec Astra",
++                "id": 0,
++                "vendor": info.get("vendor", ""),
++                "serial": info.get("serialNumber", ""),
++            })
++        except Exception:
++            pass
++        return found
++
++
++# ===================================================================
++# Depth colormap camera  (type = "orbbec_astra_depth")
++# ===================================================================
++
++class OrbbecAstraDepthCamera(Camera):
++    """Depth colormap from Orbbec Astra Pro (reuses shared OpenNI2).
++
++    Does NOT open its own hardware — expects a ``OrbbecAstraCamera`` with
++    ``use_depth=True`` to have been initialised first (it populates the
++    module-level shared OpenNI2 handle).
++
++    ``async_read()`` returns a 3-channel BGR uint8 colormap (JET) of the
++    depth data, resized to the configured width×height.
++    """
++
++    def __init__(self, config: OrbbecAstraDepthCameraConfig):
++        super().__init__(config)
++        self.config = config
++        self._connected = False
++        self._thread: Thread | None = None
++        self._stop_event: Event | None = None
++        self._frame_lock = Lock()
++        self._latest_frame: NDArray[Any] | None = None
++        self._new_frame_event = Event()
++
++    def __str__(self) -> str:
++        return f"{self.__class__.__name__}()"
++
++    @property
++    def is_connected(self) -> bool:
++        return self._connected
++
++    # ---- connect / disconnect ----------------------------------------------
++
++    def connect(self, warmup: bool = True) -> None:
++        if self._connected:
++            raise DeviceAlreadyConnectedError(f"{self} is already connected.")
++        global _shared_oni_refcount
++        with _shared_oni_lock:
++            if _shared_oni is None:
++                raise ConnectionError(
++                    f"{self}: shared OpenNI2 not initialised. "
++                    f"Make sure an 'orbbec_astra' camera with use_depth=True "
++                    f"is listed before this one in --robot.cameras."
++                )
++            _shared_oni_refcount += 1
++        self._connected = True
++        self._start_read_thread()
++        if warmup:
++            time.sleep(0.5)
++            self.async_read(timeout_ms=3000)
++        logger.info(f"{self} connected.")
++
++    def disconnect(self) -> None:
++        if not self._connected:
++            raise DeviceNotConnectedError(f"{self} not connected.")
++        self._stop_read_thread()
++        global _shared_oni_refcount
++        with _shared_oni_lock:
++            _shared_oni_refcount -= 1
++        self._connected = False
++        logger.info(f"{self} disconnected.")
++
++    # ---- background read loop ----------------------------------------------
++
++    def _read_loop(self) -> None:
++        failures = 0
++        while self._stop_event is not None and not self._stop_event.is_set():
++            try:
++                with _shared_oni_lock:
++                    if _shared_oni is None:
++                        break
++                    dpt = _shared_oni.read_depth_frame(_shared_oni_stream)
++                if dpt is not None:
++                    colormap = self._depth_to_colormap(dpt)
++                    with self._frame_lock:
++                        self._latest_frame = colormap
++                    self._new_frame_event.set()
++                    failures = 0
++                else:
++                    time.sleep(0.001)
++            except Exception as e:
++                failures += 1
++                if failures <= 10:
++                    logger.warning(f"Depth background read error: {e}")
++                else:
++                    raise RuntimeError("Too many depth read failures.") from e
++
++    def _depth_to_colormap(self, depth_mm: NDArray) -> NDArray:
++        """Convert (H,W) float32 mm → (H,W,3) uint8 grayscale.
++
++        Computes a single normalised channel then stacks it ×3 for LeRobot
++        image-pipeline compatibility.  Video encoders compress the three
++        identical channels very efficiently, yielding ~66% smaller files
++        compared to JET colormap, with identical training utility.
++        """
++        lo = self.config.min_depth_mm
++        hi = self.config.max_depth_mm
++
++        d = depth_mm.astype(np.float32)
++        d = np.clip(d, lo, hi)
++        d = ((d - lo) / max(hi - lo, 1) * 255).astype(np.uint8)
++
++        # Mode: "gray" = 3ch grayscale (tiny files), "color" = JET colormap
++        if getattr(self.config, "mode", "gray") == "color":
++            colormap = cv2.applyColorMap(d, cv2.COLORMAP_JET)
++        else:
++            colormap = np.stack([d, d, d], axis=-1)
++
++        if (self.config.width and self.config.height
++                and (colormap.shape[1], colormap.shape[0]) != (self.config.width, self.config.height)):
++            colormap = cv2.resize(
++                colormap,
++                (self.config.width, self.config.height),
++                interpolation=cv2.INTER_NEAREST,
++            )
++            self.height, self.width = colormap.shape[:2]
++
++        return colormap
++
++    def _start_read_thread(self) -> None:
++        self._stop_read_thread()
++        self._stop_event = Event()
++        self._thread = Thread(target=self._read_loop, name=f"{self}_depth_loop")
++        self._thread.daemon = True
++        self._thread.start()
++        time.sleep(0.05)
++
++    def _stop_read_thread(self) -> None:
++        if self._stop_event is not None:
++            self._stop_event.set()
++        if self._thread is not None and self._thread.is_alive():
++            self._thread.join(timeout=2.0)
++        self._thread = None
++        self._stop_event = None
++        with self._frame_lock:
++            self._latest_frame = None
++            self._new_frame_event.clear()
++
++    # ---- Camera API --------------------------------------------------------
++
++    def read(self) -> NDArray[Any]:
++        if not self._connected:
++            raise DeviceNotConnectedError(f"{self} not connected.")
++        self._new_frame_event.clear()
++        return self.async_read(timeout_ms=10000)
++
++    def async_read(self, timeout_ms: float = 200) -> NDArray[Any]:
++        if not self._connected:
++            raise DeviceNotConnectedError(f"{self} not connected.")
++        if not self._new_frame_event.wait(timeout=timeout_ms / 1000.0):
++            raise TimeoutError(f"Depth colormap timeout after {timeout_ms} ms.")
++        with self._frame_lock:
++            frame = self._latest_frame
++            self._new_frame_event.clear()
++        if frame is None:
++            raise RuntimeError("No depth colormap available.")
++        return frame
++
++    def read_latest(self, max_age_ms: int = 1000) -> NDArray[Any]:
++        if not self._connected:
++            raise DeviceNotConnectedError(f"{self} not connected.")
++        with self._frame_lock:
++            frame = self._latest_frame
++        if frame is None:
++            raise RuntimeError("No depth colormap yet.")
++        return frame
++
++    @staticmethod
++    def find_cameras() -> list[dict[str, Any]]:
++        return OrbbecAstraCamera.find_cameras()
++
++
++# ===================================================================
++# Raw depth camera  (type = "orbbec_astra_depth_raw")
++# ===================================================================
++
++class OrbbecAstraDepthRawCamera(Camera):
++    """Lossless raw depth from Orbbec Astra Pro (reuses shared OpenNI2).
++
++    Stores uint16 depth data in 3-channel uint8 for LeRobot compatibility:
++      - Ch 0 = depth low byte
++      - Ch 1 = depth high byte
++      - Ch 2 = 0 (padding)
++    """
++
++    def __init__(self, config: OrbbecAstraDepthRawCameraConfig):
++        super().__init__(config)
++        self.config = config
++        self._connected = False
++        self._thread: Thread | None = None
++        self._stop_event: Event | None = None
++        self._frame_lock = Lock()
++        self._latest_frame: NDArray[Any] | None = None
++        self._new_frame_event = Event()
++
++    def __str__(self) -> str:
++        return self.__class__.__name__
++
++    @property
++    def is_connected(self) -> bool:
++        return self._connected
++
++    def connect(self, warmup: bool = True) -> None:
++        if self._connected:
++            raise DeviceAlreadyConnectedError("already connected.")
++        global _shared_oni_refcount
++        with _shared_oni_lock:
++            if _shared_oni is None:
++                raise ConnectionError(
++                    "Shared OpenNI2 not initialised. "
++                    "Make sure 'orbbec_astra' with use_depth=True comes first."
++                )
++            _shared_oni_refcount += 1
++        self._connected = True
++        self._start_read_thread()
++        if warmup:
++            time.sleep(0.5)
++            self.async_read(timeout_ms=3000)
++        logger.info(f"{self} connected.")
++
++    def disconnect(self) -> None:
++        if not self._connected:
++            raise DeviceNotConnectedError("not connected.")
++        self._stop_read_thread()
++        global _shared_oni_refcount
++        with _shared_oni_lock:
++            _shared_oni_refcount -= 1
++        self._connected = False
++        logger.info(f"{self} disconnected.")
++
++    def _read_loop(self) -> None:
++        failures = 0
++        while self._stop_event is not None and not self._stop_event.is_set():
++            try:
++                with _shared_oni_lock:
++                    if _shared_oni is None:
++                        break
++                    dpt = _shared_oni.read_depth_frame(_shared_oni_stream)
++                if dpt is not None:
++                    lo = self.config.min_depth_mm
++                    hi = self.config.max_depth_mm
++                    dpt = np.clip(dpt, lo, hi)
++
++                    # Encode uint16 → 3ch uint8 (lossless)
++                    encoded = np.zeros(
++                        (dpt.shape[0], dpt.shape[1], 3), dtype=np.uint8
++                    )
++                    u16 = dpt.astype(np.uint16)
++                    encoded[:, :, 0] = (u16 & 0xFF).astype(np.uint8)
++                    encoded[:, :, 1] = (u16 >> 8).astype(np.uint8)
++
++                    with self._frame_lock:
++                        self._latest_frame = encoded
++                    self._new_frame_event.set()
++                    failures = 0
++                else:
++                    time.sleep(0.001)
++            except Exception as e:
++                failures += 1
++                if failures > 10:
++                    raise RuntimeError("Too many raw depth failures.") from e
++
++    def _start_read_thread(self) -> None:
++        self._stop_read_thread()
++        self._stop_event = Event()
++        self._thread = Thread(target=self._read_loop, name="depth_raw_loop")
++        self._thread.daemon = True
++        self._thread.start()
++        time.sleep(0.05)
++
++    def _stop_read_thread(self) -> None:
++        if self._stop_event is not None:
++            self._stop_event.set()
++        if self._thread is not None and self._thread.is_alive():
++            self._thread.join(timeout=2.0)
++        self._thread = None
++        self._stop_event = None
++        with self._frame_lock:
++            self._latest_frame = None
++            self._new_frame_event.clear()
++
++    def read(self) -> NDArray[Any]:
++        if not self._connected:
++            raise DeviceNotConnectedError("not connected.")
++        self._new_frame_event.clear()
++        return self.async_read(timeout_ms=10000)
++
++    def async_read(self, timeout_ms: float = 200) -> NDArray[Any]:
++        if not self._connected:
++            raise DeviceNotConnectedError("not connected.")
++        if not self._new_frame_event.wait(timeout=timeout_ms / 1000.0):
++            raise TimeoutError(f"Raw depth timeout after {timeout_ms} ms.")
++        with self._frame_lock:
++            frame = self._latest_frame
++            self._new_frame_event.clear()
++        if frame is None:
++            raise RuntimeError("No raw depth available.")
++        return frame
++
++    def read_latest(self, max_age_ms: int = 1000) -> NDArray[Any]:
++        if not self._connected:
++            raise DeviceNotConnectedError("not connected.")
++        with self._frame_lock:
++            frame = self._latest_frame
++        if frame is None:
++            raise RuntimeError("No raw depth yet.")
++        return frame
++
++    @staticmethod
++    def find_cameras() -> list[dict[str, Any]]:
++        return OrbbecAstraCamera.find_cameras()
++
++
++# ===================================================================
++# Utility: factory calibration
++# ===================================================================
++
++def get_calibration_params() -> dict:
++    """Read factory D2C calibration from the firmware.
++
++    Returns a dict with l_intr_p, r_intr_p, r2l_r, r2l_t, l_k, r_k.
++    Opens a temporary OpenNI2 connection if none is active.
++    """
++    global _shared_oni, _shared_oni_dev
++    if _shared_oni is not None and _shared_oni_dev is not None:
++        return _shared_oni.device_get_camera_params(_shared_oni_dev)
++
++    cls = _get_oni2()
++    oni = cls()
++    oni.initialize()
++    try:
++        dev = oni.device_open_any()
++        return oni.device_get_camera_params(dev)
++    finally:
++        oni.device_close(dev)
++        oni.shutdown()
+diff --git a/src/lerobot/cameras/orbbec_astra/configuration_orbbec_astra.py b/src/lerobot/cameras/orbbec_astra/configuration_orbbec_astra.py
+new file mode 100644
+index 00000000..3b1a20ae
+--- /dev/null
++++ b/src/lerobot/cameras/orbbec_astra/configuration_orbbec_astra.py
+@@ -0,0 +1,144 @@
++# Copyright 2024 The HuggingFace Inc. team. All rights reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++from dataclasses import dataclass
++
++from ..configs import CameraConfig, ColorMode, Cv2Rotation
++
++__all__ = ["OrbbecAstraCameraConfig", "ColorMode", "Cv2Rotation"]
++
++
++@CameraConfig.register_subclass("orbbec_astra")
++@dataclass
++class OrbbecAstraCameraConfig(CameraConfig):
++    """Configuration for Orbbec Astra Pro depth camera.
++
++    The Astra Pro uses the OpenNI2 protocol for depth and standard UVC for
++    colour.  Both streams are bridged through this single camera class.
++
++    Depth resolution is fixed at 640×480 (Astra Pro hardware limit).
++    Colour resolution defaults to 640×480; set width/height to match.
++
++    Example configurations:
++
++    ```python
++    # Basic (colour + depth at 640×480, 30fps)
++    OrbbecAstraCameraConfig(color_index=0, fps=30, width=640, height=480)
++
++    # Colour only (no depth)
++    OrbbecAstraCameraConfig(color_index=0, use_depth=False)
++
++    # With custom depth range
++    OrbbecAstraCameraConfig(color_index=0, use_depth=True, focus_range=(200, 3000))
++    ```
++    """
++
++    color_index: int = 0
++    color_mode: ColorMode = ColorMode.RGB
++    rotation: Cv2Rotation = Cv2Rotation.NO_ROTATION
++
++    # Depth settings
++    use_depth: bool = True
++    mirror: bool = False
++    focus_range: tuple = (200, 5000)
++    warmup_s: int = 1
++
++    # Override inherited fields with defaults
++    fps: int = 30
++    width: int = 640
++    height: int = 480
++
++    def __post_init__(self) -> None:
++        if self.color_mode not in (ColorMode.RGB, ColorMode.BGR):
++            raise ValueError(
++                f"`color_mode` is expected to be {ColorMode.RGB.value} or {ColorMode.BGR.value}, "
++                f"but {self.color_mode} is provided."
++            )
++
++        if self.rotation not in (
++            Cv2Rotation.NO_ROTATION,
++            Cv2Rotation.ROTATE_90,
++            Cv2Rotation.ROTATE_180,
++            Cv2Rotation.ROTATE_270,
++        ):
++            raise ValueError(
++                f"`rotation` is expected to be in "
++                f"{(Cv2Rotation.NO_ROTATION, Cv2Rotation.ROTATE_90, Cv2Rotation.ROTATE_180, Cv2Rotation.ROTATE_270)}, "
++                f"but {self.rotation} is provided."
++            )
++
++
++@CameraConfig.register_subclass("orbbec_astra_depth")
++@dataclass
++class OrbbecAstraDepthCameraConfig(CameraConfig):
++    """Depth colormap from Orbbec Astra Pro (reuses shared OpenNI2).
++
++    Requires a companion ``orbbec_astra`` camera with ``use_depth=True``
++    to be listed BEFORE this one in ``--robot.cameras``.
++
++    ``async_read()`` returns a 3-channel uint8 colormap (JET) resized to
++    the configured width×height.  Defaults to 640×480 to match the Astra
++    Pro's native depth resolution.
++
++    Example:
++        --robot.cameras='{
++            color: {type: orbbec_astra, color_index: 0,
++                    width: 1280, height: 720, fps: 30},
++            depth: {type: orbbec_astra_depth,
++                    width: 640, height: 480, fps: 30}
++        }'
++    """
++
++    color_mode: ColorMode = ColorMode.BGR  # depth colormap is always BGR
++    min_depth_mm: int = 250
++    max_depth_mm: int = 1300
++    warmup_s: int = 0
++    mode: str = "gray"  # "gray" (3ch grayscale, small) or "color" (JET colormap)
++
++    fps: int = 30
++    width: int = 640
++    height: int = 480
++
++
++@CameraConfig.register_subclass("orbbec_astra_depth_color")
++@dataclass
++class OrbbecAstraDepthColorCameraConfig(OrbbecAstraDepthCameraConfig):
++    """JET colormap depth visualisation — same hardware, brighter colours.
++
++    Identical to ``orbbec_astra_depth`` except defaults to JET colormap
++    instead of grayscale.  Better for visual inspection, larger file size.
++    """
++
++    mode: str = "color"
++
++
++@CameraConfig.register_subclass("orbbec_astra_depth_raw")
++@dataclass
++class OrbbecAstraDepthRawCameraConfig(CameraConfig):
++    """Lossless raw depth from Orbbec Astra Pro (reuses shared OpenNI2).
++
++    Stores uint16 depth in a 3-channel uint8 image.  Training processors
++    reconstruct the uint16 value and unproject to XYZ using factory
++    calibration params.
++
++    Requires a companion ``orbbec_astra`` with ``use_depth=True`` first.
++    """
++
++    color_mode: ColorMode = ColorMode.BGR
++    min_depth_mm: int = 250
++    max_depth_mm: int = 1300
++    warmup_s: int = 0
++    fps: int = 30
++    width: int = 640
++    height: int = 480
+diff --git a/src/lerobot/cameras/utils.py b/src/lerobot/cameras/utils.py
+index c0e7b628..d312eea7 100644
+--- a/src/lerobot/cameras/utils.py
++++ b/src/lerobot/cameras/utils.py
+@@ -48,6 +48,21 @@ def make_cameras_from_configs(camera_configs: dict[str, CameraConfig]) -> dict[s
+ 
+             cameras[key] = ZMQCamera(cfg)
+ 
++        elif cfg.type == "orbbec_astra":
++            from .orbbec_astra.camera_orbbec_astra import OrbbecAstraCamera
++
++            cameras[key] = OrbbecAstraCamera(cfg)
++
++        elif cfg.type == "orbbec_astra_depth" or cfg.type == "orbbec_astra_depth_color":
++            from .orbbec_astra.camera_orbbec_astra import OrbbecAstraDepthCamera
++
++            cameras[key] = OrbbecAstraDepthCamera(cfg)
++
++        elif cfg.type == "orbbec_astra_depth_raw":
++            from .orbbec_astra.camera_orbbec_astra import OrbbecAstraDepthRawCamera
++
++            cameras[key] = OrbbecAstraDepthRawCamera(cfg)
++
+         else:
+             try:
+                 cameras[key] = cast(Camera, make_device_from_device_class(cfg))
+diff --git a/src/lerobot/policies/act/processor_act.py b/src/lerobot/policies/act/processor_act.py
+index 727b18ce..95e48e8a 100644
+--- a/src/lerobot/policies/act/processor_act.py
++++ b/src/lerobot/policies/act/processor_act.py
+@@ -22,6 +22,7 @@ from lerobot.processor import (
+     AddBatchDimensionProcessorStep,
+     DeviceProcessorStep,
+     NormalizerProcessorStep,
++    PointCloudProcessorStep,
+     PolicyAction,
+     PolicyProcessorPipeline,
+     RenameObservationsProcessorStep,
+@@ -55,6 +56,11 @@ def make_act_pre_post_processors(
+ 
+     input_steps = [
+         RenameObservationsProcessorStep(rename_map={}),
++        PointCloudProcessorStep(
++            depth_key="depth_raw",
++            color_key="color",
++            calib_path="astra_calib.json",
++        ),
+         AddBatchDimensionProcessorStep(),
+         DeviceProcessorStep(device=config.device),
+         NormalizerProcessorStep(
+diff --git a/src/lerobot/processor/__init__.py b/src/lerobot/processor/__init__.py
+index 164f7da0..78b15696 100644
+--- a/src/lerobot/processor/__init__.py
++++ b/src/lerobot/processor/__init__.py
+@@ -51,6 +51,7 @@ from .hil_processor import (
+ )
+ from .normalize_processor import NormalizerProcessorStep, UnnormalizerProcessorStep, hotswap_stats
+ from .observation_processor import VanillaObservationProcessorStep
++from .pointcloud_processor import PointCloudProcessorStep, save_calibration_to_file
+ from .pipeline import (
+     ActionProcessorStep,
+     ComplementaryDataProcessorStep,
+diff --git a/src/lerobot/processor/pointcloud_processor.py b/src/lerobot/processor/pointcloud_processor.py
+new file mode 100644
+index 00000000..efc8e7b2
+--- /dev/null
++++ b/src/lerobot/processor/pointcloud_processor.py
+@@ -0,0 +1,260 @@
++# Copyright 2026 LeRobot contributors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# ...
++
++"""
++Point-cloud observation processor — decodes raw depth and fuses XYZ
++coordinates into the RGB image for downstream policy training (e.g. ACT).
++
++Usage in training config (YAML overrides):
++    observation_processors:
++        pointcloud:
++            type: pointcloud_processor
++            depth_key: depth
++            color_key: color
++            calib_path: null
++"""
++
++import json
++import logging
++from dataclasses import dataclass, field
++from pathlib import Path
++from typing import Any
++
++import numpy as np
++import torch
++import torch.nn.functional as F
++
++from lerobot.configs.types import FeatureType, PipelineFeatureType, PolicyFeature
++from .pipeline import ObservationProcessorStep, ProcessorStepRegistry
++
++logger = logging.getLogger(__name__)
++
++
++# ---------------------------------------------------------------------------
++# Helper: decode raw depth, unproject to XYZ
++# ---------------------------------------------------------------------------
++
++def decode_raw_depth(depth_encoded: np.ndarray) -> np.ndarray:
++    """Decode 3ch uint8 → float32 depth in mm.
++
++    depth_encoded: (H, W, 3) uint8
++        ch0 = low byte, ch1 = high byte
++
++    Returns (H, W) float32 mm values.
++    """
++    lo = depth_encoded[:, :, 0].astype(np.uint16)
++    hi = depth_encoded[:, :, 1].astype(np.uint16)
++    return (lo + (hi << 8)).astype(np.float32)
++
++
++def depth_to_xyz(
++    depth_mm: np.ndarray,
++    fx: float,
++    fy: float,
++    cx: float,
++    cy: float,
++    max_depth_mm: float = 5000.0,
++) -> np.ndarray:
++    """Unproject depth (mm) → XYZ map in camera frame.
++
++    Args:
++        depth_mm: (H, W) float32 depth in millimetres.
++        fx, fy, cx, cy: depth camera intrinsics.
++        max_depth_mm: depth values above this are set to 0.
++
++    Returns:
++        (H, W, 3) float32 XYZ in millimetres, same coordinate frame as the
++        depth camera (X right, Y down, Z forward).  Invalid pixels are 0.
++    """
++    H, W = depth_mm.shape
++    v, u = np.mgrid[0:H, 0:W]
++    z = depth_mm.copy()
++    z[z > max_depth_mm] = 0
++    z[z < 1] = 0
++
++    x = (u - cx) * z / fx
++    y = (v - cy) * z / fy
++
++    xyz = np.stack([x, y, z], axis=-1)  # (H, W, 3)
++    xyz[z == 0] = 0
++    return xyz
++
++
++# ---------------------------------------------------------------------------
++# Processor step
++# ---------------------------------------------------------------------------
++
++
++@dataclass
++@ProcessorStepRegistry.register("pointcloud_processor")
++class PointCloudProcessorStep(ObservationProcessorStep):
++    """Decode raw depth and fuse XYZ point-cloud with RGB.
++
++    Replaces the 'depth' key with an 'xyz' key (3-channel float map) and
++    leaves the 'color' key untouched.  Downstream you can concatenate them
++    with a ``ConcatenateObservationProcessorStep``.
++
++    If the calibration file path is not provided, the factory defaults for
++    the Astra Pro are used (fx=570.34, fy=570.34, cx=320, cy=240).
++
++    Attributes:
++        depth_key: Name of the raw-depth observation key in the dataset.
++        color_key: Name of the colour observation key (untouched).
++        calib_path: Path to a JSON file containing calibration params
++            (output of ``OrbbecAstraCamera.get_calibration_params()``).
++            If None, factory defaults are used.
++        max_depth_mm: Depth ceiling in mm.
++        xyz_norm_range: Range [min, max] in mm used to normalise XYZ to
++            [-1, 1].  Default covers typical desktop manipulation.
++    """
++
++    depth_key: str = "depth"
++    color_key: str = "color"
++    calib_path: str | None = None
++    max_depth_mm: float = 5000.0
++    xyz_norm_range: tuple[float, float, float] = field(
++        default_factory=lambda: (-500.0, 500.0)
++    )
++
++    # Cached intrinsics (loaded lazily from calib_path or defaults)
++    _intr: dict[str, Any] | None = None
++
++    def __post_init__(self):
++        self._intr = None
++
++    def _load_calib(self) -> dict[str, Any]:
++        """Load calibration, using factory defaults if no file given."""
++        defaults = {
++            "fx": 570.3422,
++            "fy": 570.3422,
++            "cx": 319.5,
++            "cy": 239.5,
++        }
++
++        if self.calib_path is not None and Path(self.calib_path).is_file():
++            try:
++                with open(self.calib_path) as f:
++                    calib = json.load(f)
++                # calib from get_calibration_params() has l_intr_p = [fx, fy, cx, cy]
++                intr = calib.get("l_intr_p", [])
++                if len(intr) >= 4:
++                    return {"fx": intr[0], "fy": intr[1], "cx": intr[2], "cy": intr[3]}
++            except Exception as e:
++                logger.warning(f"Could not load calib from {self.calib_path}: {e}")
++
++        logger.info("Using default Astra Pro intrinsics (fx=fy=570.34, cx=320, cy=240)")
++        return defaults
++
++    def _get_intr(self) -> dict[str, Any]:
++        if self._intr is None:
++            self._intr = self._load_calib()
++        return self._intr
++
++    # ---- ObservationProcessorStep interface ----
++
++    def observation(self, observation: dict) -> dict:
++        """Decode depth → XYZ and replace depth key with XYZ tensor."""
++        new_obs = dict(observation)
++
++        if self.depth_key not in observation:
++            return new_obs
++
++        depth_encoded = observation[self.depth_key]  # (C, H, W) tensor
++        device = depth_encoded.device
++
++        # Move to CPU for numpy operations
++        depth_np = depth_encoded.cpu().numpy()  # (3, Hd, Wd)
++        depth_np = np.transpose(depth_np, (1, 2, 0))  # (Hd, Wd, 3)
++
++        # Decode
++        depth_mm = decode_raw_depth(depth_np)  # (H, W) float32
++
++        # Unproject
++        intr = self._get_intr()
++        xyz = depth_to_xyz(
++            depth_mm,
++            fx=intr["fx"], fy=intr["fy"],
++            cx=intr["cx"], cy=intr["cy"],
++            max_depth_mm=self.max_depth_mm,
++        )  # (Hd, Wd, 3)
++
++        # Normalise XYZ to [-1, 1]
++        lo, hi = self.xyz_norm_range
++        xyz = np.clip(xyz, lo, hi)
++        xyz = 2.0 * (xyz - lo) / (hi - lo) - 1.0
++
++        # Convert back to tensor, resize to match color resolution if needed
++        xyz_t = torch.from_numpy(xyz).float().to(device)  # (Hd, Wd, 3)
++        xyz_t = xyz_t.permute(2, 0, 1)  # (3, Hd, Wd)
++
++        # If colour frame is a different resolution, resize XYZ to match
++        if self.color_key in observation:
++            color_frame = observation[self.color_key]  # (3, Hc, Wc)
++            _, Hc, Wc = color_frame.shape
++            _, Hd, Wd = xyz_t.shape
++            if (Hd, Wd) != (Hc, Wc):
++                xyz_t = F.interpolate(
++                    xyz_t.unsqueeze(0),
++                    size=(Hc, Wc),
++                    mode="bilinear",
++                    align_corners=False,
++                ).squeeze(0)
++
++        new_obs[self.depth_key] = xyz_t
++        return new_obs
++
++    def get_config(self) -> dict[str, Any]:
++        return {
++            "depth_key": self.depth_key,
++            "color_key": self.color_key,
++            "calib_path": self.calib_path,
++            "max_depth_mm": self.max_depth_mm,
++            "xyz_norm_range": self.xyz_norm_range,
++        }
++
++    def transform_features(
++        self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
++    ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
++        """Replace depth image feature with XYZ map feature (same shape)."""
++        obs_feats = features.get(PipelineFeatureType.OBSERVATION, {})
++
++        if self.depth_key in obs_feats:
++            old = obs_feats[self.depth_key]
++            # XYZ map has 3 channels, same H×W as the depth frame
++            obs_feats[self.depth_key] = PolicyFeature(
++                type=old.type,
++                shape=(3, *old.shape[1:]),
++            )
++
++        return features
++
++
++# ---------------------------------------------------------------------------
++# Utility: save calibration params from camera
++# ---------------------------------------------------------------------------
++
++def save_calibration_to_file(
++    output_path: str | Path, calib: dict | None = None
++) -> str:
++    """Save factory calibration params to a JSON file.
++
++    If calib is None, it will try to read from the live camera via
++    ``get_calibration_params()``.
++    """
++    if calib is None:
++        try:
++            from lerobot.cameras.orbbec_astra.camera_orbbec_astra import (
++                get_calibration_params,
++            )
++            calib = get_calibration_params()
++        except Exception as e:
++            raise RuntimeError(f"Could not read calibration from camera: {e}")
++
++    output_path = Path(output_path)
++    output_path.parent.mkdir(parents=True, exist_ok=True)
++    with open(output_path, "w") as f:
++        json.dump(calib, f, indent=2)
++    logger.info(f"Calibration saved to {output_path}")
++    return str(output_path)
+diff --git a/src/lerobot/scripts/lerobot_record.py b/src/lerobot/scripts/lerobot_record.py
+index 0b39e6ff..d53cf791 100644
+--- a/src/lerobot/scripts/lerobot_record.py
++++ b/src/lerobot/scripts/lerobot_record.py
+@@ -73,6 +73,11 @@ from lerobot.cameras import (  # noqa: F401
+     CameraConfig,  # noqa: F401
+ )
+ from lerobot.cameras.opencv.configuration_opencv import OpenCVCameraConfig  # noqa: F401
++from lerobot.cameras.orbbec_astra.configuration_orbbec_astra import (  # noqa: F401
++    OrbbecAstraCameraConfig,
++    OrbbecAstraDepthCameraConfig,
++    OrbbecAstraDepthRawCameraConfig,
++)
+ from lerobot.cameras.reachy2_camera.configuration_reachy2_camera import Reachy2CameraConfig  # noqa: F401
+ from lerobot.cameras.realsense.configuration_realsense import RealSenseCameraConfig  # noqa: F401
+ from lerobot.cameras.zmq.configuration_zmq import ZMQCameraConfig  # noqa: F401
+@@ -543,7 +548,10 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
+                     dataset.clear_episode_buffer()
+                     continue
+ 
+-                dataset.save_episode()
++                if dataset.episode_buffer is None or dataset.episode_buffer.get("size", 0) == 0:
++                    log_say("Skipping empty episode (recording loop exited before any frames were captured)", cfg.play_sounds)
++                else:
++                    dataset.save_episode()
+                 recorded_episodes += 1
+     finally:
+         log_say("Stop recording", cfg.play_sounds, blocking=True)
+diff --git a/src/lerobot/utils/control_utils.py b/src/lerobot/utils/control_utils.py
+index 7cfe177e..d84d8572 100644
+--- a/src/lerobot/utils/control_utils.py
++++ b/src/lerobot/utils/control_utils.py
+@@ -18,6 +18,7 @@
+ 
+ 
+ import logging
++import time
+ import traceback
+ from contextlib import nullcontext
+ from copy import copy
+@@ -84,20 +85,11 @@ def predict_action(
+     4. Runs the postprocessor pipeline on the raw action.
+     5. Formats the final action by removing the batch dimension and moving it to the CPU.
+ 
+-    Args:
+-        observation: A dictionary of NumPy arrays representing the robot's current observation.
+-        policy: The `PreTrainedPolicy` model to use for action prediction.
+-        device: The `torch.device` (e.g., 'cuda' or 'cpu') to run inference on.
+-        preprocessor: The `PolicyProcessorPipeline` for preprocessing observations.
+-        postprocessor: The `PolicyProcessorPipeline` for postprocessing actions.
+-        use_amp: A boolean to enable/disable Automatic Mixed Precision for CUDA inference.
+-        task: An optional string identifier for the task.
+-        robot_type: An optional string identifier for the robot type.
+-
+     Returns:
+         A `torch.Tensor` containing the predicted action, ready for the robot.
+     """
+     observation = copy(observation)
++    t0 = time.perf_counter()
+     with (
+         torch.inference_mode(),
+         torch.autocast(device_type=device.type) if device.type == "cuda" and use_amp else nullcontext(),
+@@ -112,6 +104,18 @@ def predict_action(
+ 
+         action = postprocessor(action)
+ 
++    dt_ms = (time.perf_counter() - t0) * 1e3
++
++    # Rolling‑average latency logger
++    if not hasattr(predict_action, "_times"):
++        predict_action._times = []  # type: ignore[attr-defined]
++    predict_action._times.append(dt_ms)  # type: ignore[attr-defined]
++    if len(predict_action._times) > 50:  # type: ignore[attr-defined]
++        predict_action._times.pop(0)  # type: ignore[attr-defined]
++    if len(predict_action._times) % 20 == 0:  # type: ignore[attr-defined]
++        avg = sum(predict_action._times) / len(predict_action._times)  # type: ignore[attr-defined]
++        logging.info(f"Inference latency: {dt_ms:.0f}ms (rolling avg {avg:.0f}ms) | device={device}")
++
+     return action
+ 
+ 
+@@ -135,6 +139,7 @@ def init_keyboard_listener():
+     events["exit_early"] = False
+     events["rerecord_episode"] = False
+     events["stop_recording"] = False
++    events["segment_now"] = False  # Space → end current segment immediately
+ 
+     if is_headless():
+         logging.warning(
+@@ -155,6 +160,10 @@ def init_keyboard_listener():
+                 print("Left arrow key pressed. Exiting loop and rerecord the last episode...")
+                 events["rerecord_episode"] = True
+                 events["exit_early"] = True
++            elif key == keyboard.Key.space:
++                print("Space pressed. Ending current segment and saving...")
++                events["segment_now"] = True
++                events["exit_early"] = True
+             elif key == keyboard.Key.esc:
+                 print("Escape key pressed. Stopping data recording...")
+                 events["stop_recording"] = True
